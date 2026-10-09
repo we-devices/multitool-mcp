@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from .device import DeviceClient, DeviceError
+from .debug import DebugSession
 
 JsonObject = dict[str, Any]
 
@@ -25,6 +26,10 @@ def _object_schema(properties: JsonObject, required: list[str] | None = None) ->
 PIN = {"type": "integer", "minimum": 0, "maximum": 63, "description": "ESP32 GPIO number."}
 OPTIONAL_PIN = {"type": "integer", "minimum": -1, "maximum": 63, "description": "ESP32 GPIO number, or -1 when unused."}
 BYTE = {"type": "integer", "minimum": 0, "maximum": 255}
+SWD_PIN = {"type": "integer", "enum": [*range(1, 19), 21, *range(38, 43), 47, 48]}
+SWD_OPTIONAL_PIN = {"type": "integer", "enum": [-1, *SWD_PIN["enum"]]}
+PORT = {"type": "integer", "minimum": 1024, "maximum": 65535}
+ADDRESS = {"type": "integer", "minimum": 0, "maximum": 4294967295}
 BYTES = {"type": "array", "items": BYTE, "maxItems": 1024}
 
 
@@ -36,17 +41,19 @@ class Tool:
     handler: Callable[[JsonObject], Any]
     read_only: bool = False
     idempotent: bool = False
+    destructive: bool = False
 
     def definition(self) -> JsonObject:
         annotations: JsonObject = {"readOnlyHint": self.read_only, "openWorldHint": False}
         if not self.read_only:
-            annotations.update({"destructiveHint": False, "idempotentHint": self.idempotent})
+            annotations.update({"destructiveHint": self.destructive, "idempotentHint": self.idempotent})
         return {"name": self.name, "description": self.description, "inputSchema": self.schema, "annotations": annotations}
 
 
 class DutTools:
-    def __init__(self, client: DeviceClient) -> None:
+    def __init__(self, client: DeviceClient, debug: DebugSession | None = None) -> None:
         self.client = client
+        self.debug = debug or DebugSession()
         self.tools = {tool.name: tool for tool in self._build_tools()}
 
     @staticmethod
@@ -66,6 +73,20 @@ class DutTools:
         return [
             Tool("device_status", "Connect to WE Multitool and return its URL and GPIO ownership map.", _object_schema({}), self.device_status, True),
             Tool("pins_get", "Read the current GPIO ownership map before assigning pins.", _object_schema({}), self.pins_get, True),
+            Tool("swd_status", "Read probe enable state, SWD/SWO pins and OpenOCD connection status.", _object_schema({}), self.swd_status, True),
+            Tool("swd_enable", "Reserve SWD pins and optional nRESET/SWO for a 3.3 V DUT with common GND. Use -1 for unused optional pins.", _object_schema({"swclk_pin": SWD_PIN, "swdio_pin": SWD_PIN, "nreset_pin": SWD_OPTIONAL_PIN, "swo_pin": SWD_OPTIONAL_PIN}, ["swclk_pin", "swdio_pin"]), self.swd_enable),
+            Tool("swd_disable", "Stop the owned OpenOCD session and disable the probe, releasing SWD/SWO pins. Disconnects any active debug client.", _object_schema({}), self.swd_disable),
+            Tool("swd_session_start", "Start an owned host OpenOCD process for the enabled probe. Config files must select CMSIS-DAP TCP, honor WE_MULTITOOL_HOST and describe the DUT. Local GDB/Tcl ports must be free.", _object_schema({"executable": {"type": "string"}, "config_files": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 8}, "scripts_dir": {"type": "string"}, "gdb_port": PORT, "tcl_port": PORT, "startup_timeout_ms": {"type": "integer", "minimum": 1000, "maximum": 30000}}, ["executable", "config_files"]), self.swd_session_start),
+            Tool("swd_session_status", "Read owned host debug session status and recent OpenOCD logs.", _object_schema({}), lambda _: self.debug.status(), True),
+            Tool("swd_session_stop", "Stop only this MCP server's OpenOCD process. By default resume a halted DUT before stopping; probe pins stay reserved.", _object_schema({"resume_target": {"type": "boolean"}}), lambda a: self.debug.stop(a.get("resume_target", True))),
+            Tool("swd_control", "Halt, resume, single-step, or reset-and-halt the DUT through owned OpenOCD. Reset changes target execution state.", _object_schema({"action": {"type": "string", "enum": ["halt", "resume", "step", "reset_halt"]}}, ["action"]), lambda a: self.debug.control_target(a["action"])),
+            Tool("swd_set_speed", "Request SWD speed in kHz. Reset hooks may override it; physical software-generated clock was not measured.", _object_schema({"speed_khz": {"type": "integer", "minimum": 1, "maximum": 8000}}, ["speed_khz"]), self.swd_set_speed, False, True),
+            Tool("swd_read_memory", "Read bounded target memory through OpenOCD. Reads of peripheral registers can have target-specific side effects.", _object_schema({"address": ADDRESS, "length": {"type": "integer", "minimum": 1, "maximum": 16384}}, ["address", "length"]), lambda a: self.debug.read_memory(a["address"], a["length"]), True),
+            Tool("swd_write_memory", "Write bounded target RAM or peripheral bytes through OpenOCD. For Flash use swd_flash.", _object_schema({"address": ADDRESS, "data": {"type": "array", "items": BYTE, "minItems": 1, "maxItems": 1024}}, ["address", "data"]), lambda a: self.debug.write_memory(a["address"], a["data"]), destructive=True),
+            Tool("swd_flash", "Program and verify a trusted local ELF through OpenOCD, then reset the DUT. Can take up to 120 seconds and erases affected Flash pages; does not automatically unlock protection.", _object_schema({"image_path": {"type": "string"}}, ["image_path"]), lambda a: self.debug.flash(a["image_path"]), destructive=True),
+            Tool("swo_start", "Enable UART SWO and selected ITM ports on a Cortex-M DUT through OpenOCD. Probe must have an SWO pin. Supply actual target trace clock; configure pin routing in the target cfg. DUT must run to emit trace.", _object_schema({"tpiu_name": {"type": "string"}, "trace_clock_hz": {"type": "integer", "minimum": 1, "maximum": 1000000000}, "baudrate": {"type": "integer", "minimum": 300, "maximum": 2000000}, "itm_ports": {"type": "array", "items": {"type": "integer", "minimum": 0, "maximum": 31}, "minItems": 1, "maxItems": 32}, "trace_port": PORT}, ["tpiu_name", "trace_clock_hz"]), self.swo_start),
+            Tool("swo_read", "Consume raw SWO trace plus incremental software ITM port text for a bounded time. Trace consumption advances the stream. Raw bytes are authoritative; no lossless throughput is promised.", _object_schema({"timeout_ms": {"type": "integer", "minimum": 0, "maximum": 30000}, "max_bytes": {"type": "integer", "minimum": 1, "maximum": 65536}}), lambda a: self.debug.read_swo(a.get("timeout_ms", 1000), a.get("max_bytes", 4096))),
+            Tool("swo_stop", "Disable owned host SWO capture and release its trace socket; SWO GPIO remains reserved until swd_disable.", _object_schema({}), lambda _: self.debug.stop_swo()),
             Tool("gpio_configure", "Configure a free GPIO as input, push-pull output, or open-drain output.", _object_schema({"pin": PIN, "direction": {"type": "string", "enum": ["input", "output", "open-drain"]}}, ["pin", "direction"]), self.gpio_configure, False, True),
             Tool("gpio_read", "Read a GPIO that is configured as input.", _object_schema({"pin": PIN}, ["pin"]), self.gpio_read, True),
             Tool("gpio_write", "Drive a GPIO configured as output. Firmware dispatches this command without an acknowledgement.", _object_schema({"pin": PIN, "level": {"type": "integer", "enum": [0, 1]}}, ["pin", "level"]), self.gpio_write, False, True),
@@ -87,6 +108,42 @@ class DutTools:
 
     def pins_get(self, _: JsonObject) -> JsonObject:
         return {"pins": self._command({"type": "pins_get"}, "pins_get").get("pins", [])}
+
+    def _probe_command(self, command: JsonObject, event: str) -> JsonObject:
+        return self._check_error(self.client.request(command, lambda m: m.get("type") == "swd_status" and m.get("event") == event))
+
+    def swd_status(self, _: JsonObject) -> JsonObject:
+        return self._probe_command({"type": "swd_status"}, "status")
+
+    def swd_enable(self, args: JsonObject) -> JsonObject:
+        pins = [args["swclk_pin"], args["swdio_pin"], args.get("nreset_pin", -1), args.get("swo_pin", -1)]
+        assigned = [pin for pin in pins if pin >= 0]
+        if len(assigned) != len(set(assigned)):
+            raise DeviceError("SWD/SWO pins must be distinct")
+        return self._probe_command({"type": "swd_enable", "swclk": pins[0], "swdio": pins[1], "nreset": pins[2], "swo": pins[3]}, "enable")
+
+    def swd_disable(self, _: JsonObject) -> JsonObject:
+        if self.debug.process is not None:
+            self.debug.stop()
+        return self._probe_command({"type": "swd_disable"}, "disable")
+
+    def swd_session_start(self, args: JsonObject) -> JsonObject:
+        probe = self.swd_status({})
+        if not probe.get("enabled"):
+            raise DeviceError("Enable the SWD probe first")
+        if probe.get("client_connected"):
+            raise DeviceError("Probe already has an OpenOCD client; stop that session first")
+        return self.debug.start(self.client.url, **args)
+
+    def swd_set_speed(self, args: JsonObject) -> JsonObject:
+        output = self.debug.command(f"adapter speed {args['speed_khz']}")
+        return {"requested_speed_khz": args["speed_khz"], "output": output}
+
+    def swo_start(self, args: JsonObject) -> JsonObject:
+        probe = self.swd_status({})
+        if not probe.get("enabled") or probe.get("swo", -1) < 0:
+            raise DeviceError("Enable a probe SWO GPIO first")
+        return self.debug.start_swo(args["tpiu_name"], args["trace_clock_hz"], args.get("baudrate", 100000), args.get("itm_ports", [0]), args.get("trace_port", 3443))
 
     def gpio_configure(self, args: JsonObject) -> JsonObject:
         return self._command({"type": "gpio_setup", "pin": args["pin"], "dir": args["direction"]}, "status")
@@ -172,8 +229,8 @@ class McpServer:
                 return self._result(request_id, {
                     "protocolVersion": requested or self.PROTOCOL_VERSION,
                     "capabilities": {"tools": {"listChanged": False}},
-                    "serverInfo": {"name": "multitool-mcp", "version": "0.1.0"},
-                    "instructions": "Debug DUTs through WE Multitool. Read pins_get before configuring pins. Prefer read-only observations first. Confirm wiring, voltage, bus role, and target limits before changing GPIO/PWM or writing UART/I2C/SPI. Commands are serialized because firmware responses have no request IDs.",
+                    "serverInfo": {"name": "multitool-mcp", "version": "0.2.0"},
+                    "instructions": "Debug DUTs through WE Multitool. Read pins_get before configuring pins. Prefer read-only observations first. Confirm wiring, voltage, bus role, and target limits before changing GPIO/PWM or writing UART/I2C/SPI. Use swd_status/swd_enable for the probe and swd_session_start for owned host OpenOCD. SWO is read through host OpenOCD, not WebSocket. Stop debug sessions before switching probe pins. Commands are serialized because firmware responses have no request IDs.",
                 })
             if method == "ping":
                 return self._result(request_id, {})
@@ -229,10 +286,15 @@ class McpServer:
         if expected == "array":
             if not isinstance(value, list):
                 raise ValueError(f"{path} must be an array")
+            if len(value) < schema.get("minItems", 0):
+                raise ValueError(f"{path} has too few items")
             if len(value) > schema.get("maxItems", len(value)):
                 raise ValueError(f"{path} has too many items")
             for index, item in enumerate(value):
                 cls._validate(item, schema.get("items", {}), f"{path}[{index}]")
+        elif expected == "boolean":
+            if not isinstance(value, bool):
+                raise ValueError(f"{path} must be a boolean")
         elif expected == "integer":
             if isinstance(value, bool) or not isinstance(value, int):
                 raise ValueError(f"{path} must be an integer")
@@ -266,4 +328,10 @@ def main() -> None:
             if response is not None:
                 print(json.dumps(response, separators=(",", ":"), ensure_ascii=False), flush=True)
     finally:
-        client.close()
+        try:
+            try:
+                server.tools.debug.stop()
+            except DeviceError as exc:
+                print(f"Debug session cleanup: {exc}", file=sys.stderr)
+        finally:
+            client.close()
