@@ -49,6 +49,11 @@ class WebSocket:
             raw.sendall(request.encode("ascii"))
             response = self._receive_headers(raw)
             status = response.split("\r\n", 1)[0]
+            if " 409 " in status:
+                raise WebSocketError(
+                    "Device control session is busy (HTTP 409). Close the other browser tab "
+                    "or MCP connection, then retry."
+                )
             if " 101 " not in status:
                 raise WebSocketError(f"WebSocket upgrade failed: {status}")
             headers = {}

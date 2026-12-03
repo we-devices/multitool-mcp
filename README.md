@@ -59,7 +59,7 @@ Read `pins_get` before configuring pins, and verify wiring, voltage, bus role, a
 - Commands are serialized because firmware responses do not carry request IDs.
 - UART data received while another command awaits a response is buffered.
 - The `gpio_set` firmware command has no acknowledgement; `gpio_write` reports it as dispatched but unverified.
-- The firmware tracks one active WebSocket response socket. Do not use the browser UI and MCP bridge concurrently.
+- Updated firmware reserves one exclusive WebSocket control session. A second browser or MCP connection receives HTTP 409 (`session_busy`); close the owner before reconnecting. Older firmware still uses the last active response socket and must not be used concurrently. Abrupt network loss may delay ownership release until the device detects disconnect.
 
 ## SWD and SWO
 
