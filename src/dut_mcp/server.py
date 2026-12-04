@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import struct
 import sys
 import traceback
 from dataclasses import dataclass
@@ -95,7 +96,7 @@ class DutTools:
             Tool("i2c_read", "Read bytes from a register on the configured I2C bus.", _object_schema({"address": {"type": "integer", "minimum": 1, "maximum": 127}, "register": BYTE, "length": {"type": "integer", "minimum": 1, "maximum": 128}}, ["address", "register", "length"]), self.i2c_read, True),
             Tool("i2c_write", "Write bytes to a register on the configured I2C bus.", _object_schema({"address": {"type": "integer", "minimum": 1, "maximum": 127}, "register": BYTE, "data": BYTES}, ["address", "register", "data"]), self.i2c_write),
             Tool("spi_configure", "Configure WE Multitool as an SPI master.", _object_schema({"cs_pin": PIN, "sck_pin": PIN, "mosi_pin": PIN, "miso_pin": PIN, "frequency_hz": {"type": "integer", "minimum": 1000}, "mode": {"type": "integer", "minimum": 0, "maximum": 3}}, ["cs_pin", "sck_pin", "mosi_pin", "miso_pin", "frequency_hz", "mode"]), self.spi_configure, False, True),
-            Tool("spi_transfer", "Write bytes and optionally read bytes in one SPI master transaction.", _object_schema({"write_data": BYTES, "read_length": {"type": "integer", "minimum": 0, "maximum": 1024}}, ["write_data", "read_length"]), self.spi_transfer),
+            Tool("spi_transfer", "Write bytes and optionally read bytes in one SPI master transaction. Up to 8192 bytes each way, with 8224 bytes total.", _object_schema({"write_data": {**BYTES, "maxItems": 8192}, "read_length": {"type": "integer", "minimum": 0, "maximum": 8192}}, ["write_data", "read_length"]), self.spi_transfer),
             Tool("uart_configure", "Configure UART2 pins and framing. Use -1 for unused CTS/RTS pins.", _object_schema({"tx_pin": PIN, "rx_pin": PIN, "baudrate": {"type": "integer", "minimum": 300, "maximum": 5000000}, "data_bits": {"type": "integer", "enum": [5, 6, 7, 8]}, "parity": {"type": "string", "enum": ["none", "even", "odd"]}, "stop_bits": {"type": "number", "enum": [1, 1.5, 2]}, "flow_control": {"type": "string", "enum": ["none", "rts", "cts", "cts_rts"]}, "cts_pin": OPTIONAL_PIN, "rts_pin": OPTIONAL_PIN}, ["tx_pin", "rx_pin"]), self.uart_configure, False, True),
             Tool("uart_write", "Send text, base64, or byte-array data to the configured DUT UART.", _object_schema({"text": {"type": "string"}, "base64_data": {"type": "string"}, "bytes": BYTES}), self.uart_write),
             Tool("uart_read", "Collect buffered UART bytes from the DUT for a bounded time.", _object_schema({"timeout_ms": {"type": "integer", "minimum": 0, "maximum": 30000}, "max_bytes": {"type": "integer", "minimum": 1, "maximum": 10240}}), self.uart_read, True),
@@ -172,7 +173,23 @@ class DutTools:
         return self._command({"type": "spi_setup", "mode": "Master", "conn_mode": args["mode"] + 1, "cs": args["cs_pin"], "sck": args["sck_pin"], "mosi": args["mosi_pin"], "miso": args["miso_pin"], "freq": args["frequency_hz"]}, "spi_response")
 
     def spi_transfer(self, args: JsonObject) -> JsonObject:
-        return self._command({"type": "spi_write", "word_length": 8, "data": args["write_data"], "data_read": args["read_length"]}, "spi_response")
+        tx, read_length = args["write_data"], args["read_length"]
+        total = len(tx) + read_length
+        if not total:
+            raise DeviceError("Supply bytes to write or a read length.")
+        if total > 8224:
+            raise DeviceError("SPI write and read lengths together must be at most 8224 bytes.")
+        request = struct.pack("<BBHH", 1, 1, len(tx), read_length) + bytes(tx)
+        reply = self.client.request_spi(request)
+        if len(reply) < 8:
+            raise DeviceError("Incomplete binary SPI reply")
+        version, operation, length, status = struct.unpack_from("<BBHI", reply)
+        if (version, operation) != (1, 1) or len(reply) != 8 + length or length != (0 if status else read_length):
+            raise DeviceError("Invalid binary SPI reply")
+        if status:
+            raise DeviceError(f"SPI transfer failed (ESP-IDF status 0x{status:X})")
+        return {"type": "spi_response", "event": "transfer", "error": False,
+                "result_type": 2 if length else 1, "data": list(reply[8:]) if length else tx}
 
     def uart_configure(self, args: JsonObject) -> JsonObject:
         command = {
@@ -191,14 +208,14 @@ class DutTools:
         if len(choices) != 1:
             raise DeviceError("Provide exactly one of text, base64_data, or bytes")
         if choices[0] == "text":
-            data: Any = args["text"]
+            data = args["text"].encode("utf-8")
         elif choices[0] == "base64_data":
             try:
-                data = list(base64.b64decode(args["base64_data"], validate=True))
+                data = base64.b64decode(args["base64_data"], validate=True)
             except (ValueError, TypeError) as exc:
                 raise DeviceError("base64_data is not valid base64") from exc
         else:
-            data = args["bytes"]
+            data = bytes(args["bytes"])
         response = self.client.request({"type": "uart_write", "data": data}, lambda message: message.get("type") == "uart_response" and "error" in message)
         return self._check_error(response)
 

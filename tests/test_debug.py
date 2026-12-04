@@ -1,4 +1,3 @@
-import base64
 import json
 import socket
 import subprocess
@@ -18,7 +17,7 @@ def call(server, name, **args):
 def test_probe_matches_event_and_preserves_uart_data():
     server, transport = make_server([
         {'type': 'swd_status', 'event': 'status', 'enabled': False},
-        {'type': 'uart_response', 'data': base64.b64encode(b'log').decode()},
+        b'\x01\x02log',
         {'type': 'swd_status', 'event': 'enable', 'error': False, 'enabled': True, 'swo': 17},
     ])
     result = call(server, 'swd_enable', swclk_pin=8, swdio_pin=3, nreset_pin=18, swo_pin=17)

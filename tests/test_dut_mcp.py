@@ -1,10 +1,11 @@
-import base64
-import json
 import socket
+
+import pytest
 
 from dut_mcp.device import DeviceClient
 from dut_mcp.server import DutTools, McpServer
-from dut_mcp.websocket import WebSocket
+from dut_mcp.websocket import WebSocket, WebSocketError
+from dut_mcp.wire import decode, encode
 
 
 class FakeTransport:
@@ -19,14 +20,15 @@ class FakeTransport:
     def close(self):
         self.connected = False
 
-    def send_text(self, text):
+    def send_binary(self, packet):
         self.connected = True
-        self.sent.append(json.loads(text))
+        self.sent.append(decode(packet))
 
-    def receive_text(self, timeout=None):
+    def receive_binary(self, timeout=None):
         if not self.responses:
             raise socket.timeout()
-        return json.dumps(self.responses.pop(0))
+        reply = self.responses.pop(0)
+        return reply if isinstance(reply, bytes) else encode(reply)
 
 
 class FakeSocket:
@@ -70,7 +72,7 @@ def test_initialize_and_tool_annotations():
 
 def test_i2c_read_translates_wire_contract():
     server, transport = make_server([
-        {"type": "uart_response", "data": base64.b64encode(b"boot").decode()},
+        b"\x01\x02boot",
         {"type": "i2c_response", "result_type": 2, "addr": 0x48, "data": [1, 2]},
     ])
     response = server.handle({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "i2c_read", "arguments": {"address": 0x48, "register": 1, "length": 2}}})
@@ -79,12 +81,13 @@ def test_i2c_read_translates_wire_contract():
 
 
 def test_uart_rx_is_buffered_while_waiting_for_ack():
-    server, _ = make_server([
-        {"type": "uart_response", "data": base64.b64encode(b"hello").decode()},
+    server, transport = make_server([
+        b"\x01\x02hello",
         {"type": "uart_response", "data": "Data has been sent", "error": False},
     ])
-    write = server.handle({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "uart_write", "arguments": {"text": "AT\r\n"}}})
+    write = server.handle({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "uart_write", "arguments": {"text": "AT\0\r\n"}}})
     assert write["result"].get("isError") is not True
+    assert transport.sent == [{"type": "uart_write", "data": [65, 84, 0, 13, 10]}]
     read = server.handle({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "uart_read", "arguments": {"timeout_ms": 0, "max_bytes": 20}}})
     assert read["result"]["structuredContent"]["text_utf8"] == "hello"
 
@@ -123,18 +126,25 @@ def test_arguments_are_validated_before_device_access():
     assert transport.sent == []
 
 
-def test_websocket_decodes_server_text_frame():
+def test_websocket_decodes_server_binary_frame():
+    websocket = WebSocket("ws://test/ws")
+    websocket._socket = FakeSocket(b"\x82\x05hello")
+    assert websocket.receive_binary() == b"hello"
+
+
+def test_websocket_rejects_text_frames():
     websocket = WebSocket("ws://test/ws")
     websocket._socket = FakeSocket(b"\x81\x05hello")
-    assert websocket.receive_text() == "hello"
+    with pytest.raises(WebSocketError):
+        websocket.receive_binary()
 
 
-def test_websocket_masks_client_text_frame():
+def test_websocket_masks_client_binary_frame():
     websocket = WebSocket("ws://test/ws")
     sock = FakeSocket()
     websocket._socket = sock
-    websocket.send_text("hello")
-    assert sock.outgoing[0] == 0x81
+    websocket.send_binary(b"hello")
+    assert sock.outgoing[0] == 0x82
     assert sock.outgoing[1] & 0x80
     length = sock.outgoing[1] & 0x7F
     mask = sock.outgoing[2:6]

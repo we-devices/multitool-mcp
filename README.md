@@ -2,7 +2,7 @@
 
 `multitool-mcp` is a dependency-free [Model Context Protocol](https://modelcontextprotocol.io/) server for inspecting and debugging a device under test (DUT) through a Wise Electronics WE Multitool.
 
-It runs over standard input/output and bridges the Multitool's JSON-over-WebSocket API. It exposes bounded MCP tools for GPIO, I2C, SPI, UART, PWM, GPIO ownership, SWD debugging, and SWO trace. SWD/SWO tools manage a host OpenOCD process connected to the Multitool CMSIS-DAP TCP probe.
+It accepts MCP JSON-RPC over standard input/output and connects to the Multitool over binary WebSocket. It exposes bounded MCP tools for GPIO, I2C, SPI, UART, PWM, GPIO ownership, SWD debugging, and SWO trace. SWD/SWO tools manage a host OpenOCD process connected to the Multitool CMSIS-DAP TCP probe.
 
 ## Requirements
 
@@ -59,7 +59,8 @@ Read `pins_get` before configuring pins, and verify wiring, voltage, bus role, a
 - Commands are serialized because firmware responses do not carry request IDs.
 - UART data received while another command awaits a response is buffered.
 - The `gpio_set` firmware command has no acknowledgement; `gpio_write` reports it as dispatched but unverified.
-- Updated firmware reserves one exclusive WebSocket control session. A second browser or MCP connection receives HTTP 409 (`session_busy`); close the owner before reconnecting. Older firmware still uses the last active response socket and must not be used concurrently. Abrupt network loss may delay ownership release until the device detects disconnect.
+- The device firmware must support the binary WebSocket protocol. It reserves one exclusive control session. A second browser or MCP connection receives HTTP 409 (`session_busy`). Abrupt network loss may delay ownership release until the device detects disconnect.
+- `spi_transfer` accepts up to 8192 bytes in either direction and 8224 bytes combined. UART bytes travel as raw binary on the device connection.
 
 ## SWD and SWO
 

@@ -1,9 +1,7 @@
-"""Client for the JSON-over-WebSocket protocol implemented by WE Multitool."""
+"""Client for the binary WebSocket protocol implemented by WE Multitool."""
 
 from __future__ import annotations
 
-import base64
-import json
 import socket
 import threading
 import time
@@ -12,6 +10,7 @@ from collections.abc import Callable
 from typing import Any
 
 from .websocket import WebSocket, WebSocketError
+from .wire import SPI, VERSION, decode, encode
 
 
 class DeviceError(RuntimeError):
@@ -23,7 +22,7 @@ Matcher = Callable[[Message], bool]
 
 
 class DeviceClient:
-    """Serializes commands because the firmware protocol has no request IDs."""
+    """Keeps command exchanges ordered because firmware messages have no request IDs."""
 
     def __init__(self, url: str, timeout: float = 5.0, transport: WebSocket | None = None) -> None:
         self.url, self.timeout = url, timeout
@@ -43,7 +42,7 @@ class DeviceClient:
     def request(self, command: Message, matcher: Matcher, timeout: float | None = None) -> Message:
         with self._lock:
             try:
-                self._ws.send_text(json.dumps(command, separators=(",", ":")))
+                self._ws.send_binary(encode(command))
                 deadline = time.monotonic() + (self.timeout if timeout is None else timeout)
                 while True:
                     remaining = deadline - time.monotonic()
@@ -53,16 +52,33 @@ class DeviceClient:
                     if matcher(message):
                         return message
                     self._pending.append(message)
-            except (OSError, socket.timeout, WebSocketError) as exc:
-                self._ws.close()
+            except (OSError, WebSocketError, DeviceError, ValueError) as exc:
+                self.close()
                 raise DeviceError(f"Device communication failed: {exc}") from exc
 
     def send(self, command: Message) -> None:
         with self._lock:
             try:
-                self._ws.send_text(json.dumps(command, separators=(",", ":")))
-            except (OSError, socket.timeout, WebSocketError) as exc:
-                self._ws.close()
+                self._ws.send_binary(encode(command))
+            except (OSError, WebSocketError, ValueError) as exc:
+                self.close()
+                raise DeviceError(f"Device communication failed: {exc}") from exc
+
+    def request_spi(self, payload: bytes) -> bytes:
+        with self._lock:
+            try:
+                self._ws.send_binary(payload)
+                deadline = time.monotonic() + self.timeout
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise DeviceError("Timed out waiting for a binary device reply")
+                    message = self._ws.receive_binary(remaining)
+                    if message.startswith(bytes((VERSION, SPI))):
+                        return message
+                    self._pending.append(decode(message))
+            except (OSError, WebSocketError, DeviceError, ValueError) as exc:
+                self.close()
                 raise DeviceError(f"Device communication failed: {exc}") from exc
 
     def read_uart(self, timeout: float, max_bytes: int) -> bytes:
@@ -80,27 +96,17 @@ class DeviceClient:
                         message = self._receive(remaining)
                     except socket.timeout:
                         break
-                    except (OSError, WebSocketError) as exc:
-                        self._ws.close()
+                    except (OSError, WebSocketError, ValueError) as exc:
+                        self.close()
                         raise DeviceError(f"Device communication failed: {exc}") from exc
                     if not self._is_uart_data(message):
                         self._pending.append(message)
                         continue
-                try:
-                    output.extend(base64.b64decode(message["data"], validate=True))
-                except (ValueError, TypeError) as exc:
-                    raise DeviceError("Device returned invalid base64 UART data") from exc
+                output.extend(message["data"])
             return bytes(output[:max_bytes])
 
     def _receive(self, timeout: float) -> Message:
-        raw = self._ws.receive_text(timeout)
-        try:
-            message = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            raise DeviceError(f"Device returned invalid JSON: {raw[:200]}") from exc
-        if not isinstance(message, dict):
-            raise DeviceError("Device response is not a JSON object")
-        return message
+        return decode(self._ws.receive_binary(timeout))
 
     def _take_pending(self, matcher: Matcher) -> Message | None:
         for index, message in enumerate(self._pending):
@@ -111,4 +117,4 @@ class DeviceClient:
 
     @staticmethod
     def _is_uart_data(message: Message) -> bool:
-        return message.get("type") == "uart_response" and "error" not in message
+        return message.get("type") == "uart_response" and message.get("event") == "rx" and isinstance(message.get("data"), bytes)

@@ -10,6 +10,8 @@ import ssl
 import struct
 from urllib.parse import urlsplit
 
+from .wire import MAX_PACKET
+
 
 class WebSocketError(RuntimeError):
     pass
@@ -80,11 +82,11 @@ class WebSocket:
         finally:
             sock.close()
 
-    def send_text(self, text: str) -> None:
+    def send_binary(self, data: bytes) -> None:
         self.connect()
-        self._send_frame(0x1, text.encode("utf-8"))
+        self._send_frame(0x2, data)
 
-    def receive_text(self, timeout: float | None = None) -> str:
+    def receive_binary(self, timeout: float | None = None) -> bytes:
         if self._socket is None:
             raise WebSocketError("WebSocket is not connected")
         previous_timeout = self._socket.gettimeout()
@@ -92,6 +94,7 @@ class WebSocket:
             self._socket.settimeout(timeout)
         try:
             fragments = bytearray()
+            started = False
             while True:
                 final, opcode, payload = self._receive_frame()
                 if opcode == 0x8:
@@ -102,11 +105,14 @@ class WebSocket:
                     continue
                 if opcode == 0xA:
                     continue
-                if opcode not in {0x0, 0x1}:
-                    raise WebSocketError(f"Unsupported WebSocket opcode: {opcode}")
+                if opcode != (0x0 if started else 0x2):
+                    raise WebSocketError(f"Unexpected WebSocket opcode: {opcode}")
+                started = True
+                if len(fragments) + len(payload) > MAX_PACKET:
+                    raise WebSocketError("Device WebSocket message exceeds the size limit")
                 fragments.extend(payload)
                 if final:
-                    return fragments.decode("utf-8")
+                    return bytes(fragments)
         finally:
             if self._socket is not None:
                 self._socket.settimeout(previous_timeout)
@@ -131,6 +137,8 @@ class WebSocket:
             length = struct.unpack("!H", self._read_exact(2))[0]
         elif length == 127:
             length = struct.unpack("!Q", self._read_exact(8))[0]
+        if length > MAX_PACKET:
+            raise WebSocketError("Device WebSocket frame exceeds the size limit")
         mask = self._read_exact(4) if masked else b""
         payload = self._read_exact(length)
         if masked:
