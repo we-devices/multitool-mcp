@@ -13,6 +13,8 @@ from typing import Any, Callable
 
 from .device import DeviceClient, DeviceError
 from .debug import DebugSession
+from .backtrace import backtrace
+from .symbols import symbolize
 
 JsonObject = dict[str, Any]
 
@@ -72,6 +74,17 @@ class DutTools:
 
     def _build_tools(self) -> list[Tool]:
         return [
+            Tool("swd_symbolize", "Resolve Thumb instruction addresses in a trusted local Arm ELF, offline.",
+                 _object_schema({"image_path": {"type":"string"},
+                                 "addresses":{"type":"array","items":ADDRESS,"minItems":1,"maxItems":64}},
+                                ["image_path","addresses"]), lambda a: symbolize(**a), True),
+            Tool("swd_backtrace", "Unwind a 64 KiB nRF52832 with its matching ELF. Use capture_session for a saved crash, embedded_session for live /mcp, or neither for halted OpenOCD.",
+                 _object_schema({"image_path":{"type":"string"}, "embedded_session":{"type":"string"},
+                                 "capture_session":{"type":"string"},
+                                 "capture_id":{"type":"integer","minimum":1,"maximum":4294967295},
+                                 "max_frames":{"type":"integer","minimum":1,"maximum":64},
+                                 "stack_bytes":{"type":"integer","minimum":32,"maximum":8192}},
+                                ["image_path"]), lambda a: backtrace(self.debug,self.client.url,**a), True),
             Tool("device_status", "Connect to WE Multitool and return its URL and GPIO ownership map.", _object_schema({}), self.device_status, True),
             Tool("pins_get", "Read the current GPIO ownership map before assigning pins.", _object_schema({}), self.pins_get, True),
             Tool("swd_status", "Read probe enable state, SWD/SWO pins and OpenOCD connection status.", _object_schema({}), self.swd_status, True),
