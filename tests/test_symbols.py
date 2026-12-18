@@ -106,15 +106,21 @@ def test_bounds_and_invalid_requests():
             stack.word(address)
 
 
-def test_detached_snapshot(program, monkeypatch):
+@pytest.mark.parametrize("sp,target", [
+    (0x20000200, None),
+    (0x20027fd8, dict(family="stm32l452re", ram_base=0x20000000, ram_kib=160)),
+    (0x20005fd8, dict(family="nrf52", ram_base=0x20000000, ram_kib=24)),
+])
+def test_detached_snapshot(program, monkeypatch, sp, target):
     server, ws = make_server()
-    sp = 0x20000200
     regs = {f"r{i}":0 for i in range(13)}
     regs.update(pc=0x3000,xpsr=3,lr=0xfffffff9,sp=sp,msp=sp)
     stack = struct.pack("<10I",0,90,0,0,0,0x100d,0x100e,0x01000000,0,0x1005)
     fault = dict(cfsr=65536,hfsr=1<<30,flags=["UNDEFINSTR","FORCED"])
     saved = dict(status="captured",stack_address=sp,stack_hex=stack.hex(),
                  snapshot=dict(registers=regs,uptime_us=12345,fault=fault))
+    if target is not None:
+        saved["snapshot"]["target"] = target
     reads = []
 
     @contextmanager
@@ -137,6 +143,12 @@ def test_detached_snapshot(program, monkeypatch):
     assert reads[-1] == ("crash_read",{"id":7})
     assert trace["capture_id"]==7 and trace["capture_unix_ms"]==1700000000123
     assert call(server,"swd_backtrace",image_path=program,capture_id=7)["isError"]
+    if target is not None:
+        saved["stack_hex"] = (stack + b"extra").hex()
+        assert call(server,"swd_backtrace",**args)["isError"]
+        saved["snapshot"]["target"] = {"ram_kib": 160}
+        assert call(server,"swd_backtrace",**args)["isError"]
+        saved["snapshot"]["target"] = target
     saved["stack_hex"] = stack[:32].hex()
     assert call(server,"swd_backtrace",**args)["structuredContent"]["stop_reason"]=="stack_limit"
     saved["status"]="expired"

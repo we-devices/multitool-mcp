@@ -1,4 +1,4 @@
-"""Read-only nRF52832 stack capture through owned OpenOCD or an embedded session."""
+"""Unwind saved Cortex-M captures or a live nRF52832 through OpenOCD or an embedded session."""
 from __future__ import annotations
 
 from contextlib import contextmanager
@@ -45,9 +45,9 @@ def _embedded(url, session):
 
 
 class Stack:
-    def __init__(self, read, start, limit):
+    def __init__(self, read, start, limit, ram_end=0x20010000):
         self.start = start
-        self.end = min(0x20010000, start + limit)
+        self.end = min(ram_end, start + limit)
         self.read = read
         self.cache = {}
 
@@ -77,6 +77,7 @@ def _capture(elf, registers, memory, max_frames, stack_bytes, saved=None):
             raise DeviceError("Short debug read")
         return data
 
+    ram_base, ram_end = saved["ram_range"] if saved is not None else (0x20000000, 0x20010000)
     r = registers()
     if saved is None and (read(0x10000100,4) != bytes.fromhex("32280500")
                           or int.from_bytes(read(0x1000010c,4),"little") != 64):
@@ -97,22 +98,22 @@ def _capture(elf, registers, memory, max_frames, stack_bytes, saved=None):
         if lr in (0xfffffff1,0xfffffff9,0xfffffffd,0xffffffe1,0xffffffe9,0xffffffed) and not cf & 0x3838:
             sp = r["psp" if lr & 4 else "msp"]
             size = 32 if lr & 16 else 104
-            if sp % 4 == 0 and 0x20000000 <= sp <= 0x20010000-size:
+            if sp % 4 == 0 and ram_base <= sp <= ram_end-size:
                 words = struct.unpack("<8I",read(sp,32))
                 xpsr = words[7]
                 before = sp + size + (4 if xpsr & 512 else 0)
-                if (before <= 0x20010000 and xpsr & (1<<24) and not words[6] & 1
+                if (before <= ram_end and xpsr & (1<<24) and not words[6] & 1
                         and bool(xpsr & 511) != bool(lr & 8)):
                     context.update({13:before, 14:words[5], 15:words[6]})
                     report["origin"] = "candidate_exception_frame"
         if report["origin"] == "halted_cpu":
             report["warning"] = "Could not validate interrupted context. Showing handler frames only."
     sp = context[13]
-    if sp % 4 or not 0x20000000 <= sp <= 0x20010000:
-        raise DeviceError("SP outside aligned nRF52832 SRAM")
+    if sp % 4 or not ram_base <= sp <= ram_end:
+        raise DeviceError("SP outside aligned target SRAM")
     if saved is not None:
         stack_bytes = min(stack_bytes, max(0, saved["stack_end"] - sp))
-    frames, reason = unwind(elf,context,Stack(read,sp,stack_bytes),max_frames)
+    frames, reason = unwind(elf,context,Stack(read,sp,stack_bytes,ram_end),max_frames)
     if registers() != r:
         raise DeviceError("Register context changed during capture")
     locations = elf.lookup([r["pc"]] + [frame["pc"] for frame in frames])
@@ -127,7 +128,16 @@ def _retained(elf, result, max_frames, stack_bytes):
     saved = result["snapshot"]
     base = result["stack_address"]
     data = bytes.fromhex(result["stack_hex"])
-    if not (0x20000000 <= base < base+len(data) <= 0x20010000) or len(data) > 8192:
+    # Legacy reports predate target metadata and were restricted to the 64 KiB nRF52832.
+    target = saved.get("target", {"ram_base": 0x20000000, "ram_kib": 64})
+    if not isinstance(target, dict):
+        raise DeviceError("Invalid saved target map")
+    start, kib = target.get("ram_base"), target.get("ram_kib")
+    if type(start) is not int or type(kib) is not int or start < 0 or start % 4 or kib <= 0:
+        raise DeviceError("Invalid saved target map")
+    end = start + 1024*kib
+    if (end > 1 << 32 or type(base) is not int or base % 4 or
+            not start <= base < base+len(data) <= end or len(data) > 8192):
         raise DeviceError("Invalid saved stack range")
 
     def memory(addr, size):
@@ -137,7 +147,7 @@ def _retained(elf, result, max_frames, stack_bytes):
         return {"hex":data[offset:offset+size].hex()}
 
     trace = _capture(elf,lambda: saved["registers"],memory,max_frames,stack_bytes,
-                     dict(saved,stack_end=base+len(data)))
+                     dict(saved,stack_end=base+len(data),ram_range=(start,end)))
     trace.update(capture_uptime_us=saved["uptime_us"],flags=saved["fault"]["flags"])
     if "id" in result:
         trace["capture_id"] = result["id"]

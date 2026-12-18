@@ -78,7 +78,7 @@ class DutTools:
                  _object_schema({"image_path": {"type":"string"},
                                  "addresses":{"type":"array","items":ADDRESS,"minItems":1,"maxItems":64}},
                                 ["image_path","addresses"]), lambda a: symbolize(**a), True),
-            Tool("swd_backtrace", "Unwind a 64 KiB nRF52832 with its matching ELF. Use capture_session for a saved crash, embedded_session for live /mcp, or neither for halted OpenOCD.",
+            Tool("swd_backtrace", "Unwind a saved Cortex-M capture or live 64 KiB nRF52832 with its matching ELF. Use capture_session for a saved crash, embedded_session for live /mcp, or neither for halted OpenOCD.",
                  _object_schema({"image_path":{"type":"string"}, "embedded_session":{"type":"string"},
                                  "capture_session":{"type":"string"},
                                  "capture_id":{"type":"integer","minimum":1,"maximum":4294967295},
