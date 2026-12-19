@@ -41,7 +41,7 @@ For clients that use a TOML `mcp_servers` table:
 ```toml
 [mcp_servers.we_multitool_dut]
 command = "multitool-mcp"
-env_vars = ["WE_MULTITOOL_URL", "WE_MULTITOOL_TIMEOUT_SECONDS"]
+env_vars = ["WE_MULTITOOL_URL", "WE_MULTITOOL_TIMEOUT_SECONDS", "WE_MULTITOOL_CA", "WE_MULTITOOL_TOKEN"]
 tool_timeout_sec = 150
 ```
 
@@ -50,8 +50,11 @@ Set these variables in the environment your client passes to the server to overr
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `WE_MULTITOOL_URL` | `ws://we-multitool.local/ws` | Device WebSocket endpoint. If the hostname does not resolve, use the device's LAN address and keep the `/ws` suffix. |
-| `WE_MULTITOOL_TOKEN` | unset | Operator token from the running firmware build's private `.cache/mcp-auth.json`. Required for protected WebSockets. Leave unset for legacy devices. |
+| `WE_MULTITOOL_TOKEN` | unset | Operator token from the running build's private `mcp-auth.json`. Required for protected WebSockets. Leave unset for legacy devices. |
+| `WE_MULTITOOL_CA` | unset | Path to the trusted device `ca.crt`. Selects `wss://we-multitool.local/ws` by default and rejects plaintext URLs. |
 | `WE_MULTITOOL_TIMEOUT_SECONDS` | `5` | Device communication timeout in seconds. The MCP client's tool timeout is separate. |
+
+For a TLS build, obtain the CA file from the trusted provisioning machine. Use `wss://` with a name or IP listed in the device certificate. Without an explicit CA, WSS uses the system trust store. Verification failures stop the connection before authentication. CMSIS-DAP on port 4441 remains unencrypted.
 
 Pass the token through the bridge environment. Keep it out of URLs, logs and checked-in configuration. The bridge sends it on every WebSocket upgrade. Use an isolated bench network because `ws://` is unencrypted.
 
@@ -112,8 +115,9 @@ For a live stack, halt the target first. Call `swd_backtrace` with
 The default transport is this server's owned OpenOCD session. To use
 the Multitool's embedded OpenOCD instead, supply `embedded_session` from
 its `swd_session_start` and set `WE_MULTITOOL_URL` to that device's
-`ws://host/ws` address. The tool uses HTTP `/mcp` on the same host and
-port without opening a WebSocket. Close competing connections first.
+`wss://host/ws` address for TLS or `ws://host/ws` for HTTP. The tool sends
+the operator token to `/mcp` with the matching transport and port
+without opening a WebSocket. Close competing connections first.
 Use the embedded endpoint only on a trusted bench network.
 
 For an autonomous nRF52832 capture, call `swd_crash_arm` on the embedded

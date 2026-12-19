@@ -342,7 +342,8 @@ class McpServer:
 
 
 def main() -> None:
-    url = os.environ.get("WE_MULTITOOL_URL", "ws://we-multitool.local/ws")
+    scheme = "wss" if "WE_MULTITOOL_CA" in os.environ else "ws"
+    url = os.environ.get("WE_MULTITOOL_URL", f"{scheme}://we-multitool.local/ws")
     timeout = float(os.environ.get("WE_MULTITOOL_TIMEOUT_SECONDS", "5"))
     client = DeviceClient(url, timeout)
     server = McpServer(DutTools(client))

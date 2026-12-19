@@ -18,6 +18,20 @@ class WebSocketError(RuntimeError):
     pass
 
 
+def operator_token() -> str:
+    token = os.environ.get("WE_MULTITOOL_TOKEN", "")
+    if token and not re.fullmatch(r"[a-f0-9]{64}", token):
+        raise WebSocketError("WE_MULTITOOL_TOKEN must contain 64 lowercase hexadecimal characters")
+    return token
+
+
+def device_context(scheme: str) -> ssl.SSLContext | None:
+    ca = os.environ.get("WE_MULTITOOL_CA")
+    if ca is not None and (not ca or scheme != "wss"):
+        raise WebSocketError("WE_MULTITOOL_CA requires a certificate file and a wss:// device URL")
+    return ssl.create_default_context(cafile=ca) if scheme == "wss" else None
+
+
 class WebSocket:
     def __init__(self, url: str, timeout: float = 5.0) -> None:
         self.url = url
@@ -34,14 +48,17 @@ class WebSocket:
         uri = urlsplit(self.url)
         if uri.scheme not in {"ws", "wss"} or not uri.hostname:
             raise WebSocketError("Device URL must use ws:// or wss://")
-        token = os.environ.get("WE_MULTITOOL_TOKEN", "")
-        if token and not re.fullmatch(r"[a-f0-9]{64}", token):
-            raise WebSocketError("WE_MULTITOOL_TOKEN must contain 64 lowercase hexadecimal characters")
+        token = operator_token()
         authorization = f"Authorization: Bearer {token}\r\n" if token else ""
+        context = device_context(uri.scheme)
         port = uri.port or (443 if uri.scheme == "wss" else 80)
         raw = socket.create_connection((uri.hostname, port), timeout=self.timeout)
-        if uri.scheme == "wss":
-            raw = ssl.create_default_context().wrap_socket(raw, server_hostname=uri.hostname)
+        if context:
+            try:
+                raw = context.wrap_socket(raw, server_hostname=uri.hostname)
+            except OSError:
+                raw.close()
+                raise
         raw.settimeout(self.timeout)
         key = base64.b64encode(os.urandom(16)).decode("ascii")
         path = uri.path or "/"

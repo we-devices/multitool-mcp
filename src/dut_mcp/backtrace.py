@@ -9,6 +9,7 @@ import struct
 from urllib.parse import urlsplit
 
 from .device import DeviceError
+from .websocket import WebSocketError, device_context, operator_token
 from .symbols import Stop, image, unwind
 
 
@@ -17,16 +18,27 @@ def _embedded(url, session):
     if not re.fullmatch("[0-9a-fA-F]{32}", session):
         raise DeviceError("Expected a 32-digit embedded session key")
     endpoint = urlsplit(url)
-    if endpoint.scheme != "ws" or not endpoint.hostname:
-        raise DeviceError("Configure WE_MULTITOOL_URL with the Multitool ws:// address")
-    conn = http.client.HTTPConnection(endpoint.hostname, endpoint.port, timeout=10)
+    if endpoint.scheme not in {"ws", "wss"} or not endpoint.hostname:
+        raise DeviceError("Configure WE_MULTITOOL_URL with the Multitool ws:// or wss:// address")
+    try:
+        context = device_context(endpoint.scheme)
+        token = operator_token()
+    except (WebSocketError, OSError) as exc:
+        raise DeviceError(str(exc)) from exc
+    if not token:
+        raise DeviceError("Set WE_MULTITOOL_TOKEN for embedded MCP access")
+    if context:
+        conn = http.client.HTTPSConnection(endpoint.hostname, endpoint.port, timeout=10, context=context)
+    else:
+        conn = http.client.HTTPConnection(endpoint.hostname, endpoint.port, timeout=10)
 
     def call(name, **kw):
         body = {"jsonrpc":"2.0", "id":1, "method":"tools/call",
                 "params":{"name":"swd_"+name, "arguments":{"session":session, **kw}}}
         try:
             conn.request("POST", "/mcp", json.dumps(body),
-                         {"Content-Type":"application/json", "Accept":"application/json, text/event-stream"})
+                         {"Content-Type":"application/json", "Accept":"application/json, text/event-stream",
+                          "Authorization": "Bearer " + token})
             response = conn.getresponse()
             raw = response.read(65537)
             if response.status != 200 or len(raw) > 65536:

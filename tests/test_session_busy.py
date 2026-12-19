@@ -69,3 +69,36 @@ def test_successful_upgrade_with_or_without_operator(monkeypatch, token):
     assert ws.connected
     assert (b"Authorization:" in sock.sendall.call_args.args[0]) == bool(token)
     ws.close()
+
+
+@pytest.mark.parametrize("ca", ["", "device-ca.crt"])
+def test_configured_ca_forbids_plaintext(monkeypatch, ca):
+    from dut_mcp.backtrace import _embedded
+    from dut_mcp.device import DeviceError
+
+    monkeypatch.setenv("WE_MULTITOOL_CA", ca)
+    monkeypatch.setenv("WE_MULTITOOL_TOKEN", "a" * 64)
+    with patch("socket.create_connection") as connect:
+        with pytest.raises(WebSocketError, match="WE_MULTITOOL_CA"):
+            WebSocket("ws://device/ws").connect()
+        with pytest.raises(DeviceError, match="WE_MULTITOOL_CA"):
+            with _embedded("ws://device/ws", "b" * 32):
+                pytest.fail("opened plaintext session")
+        connect.assert_not_called()
+
+
+def test_wss_verifies_before_sending_token(monkeypatch):
+    import ssl
+
+    monkeypatch.setenv("WE_MULTITOOL_CA", "device-ca.crt")
+    monkeypatch.setenv("WE_MULTITOOL_TOKEN", "a" * 64)
+    raw = Mock()
+    with patch("socket.create_connection", return_value=raw), patch("ssl.create_default_context") as create:
+        context = create.return_value
+        context.wrap_socket.side_effect = ssl.SSLCertVerificationError("wrong identity")
+        with pytest.raises(ssl.SSLCertVerificationError):
+            WebSocket("wss://device/ws").connect()
+        create.assert_called_once_with(cafile="device-ca.crt")
+        context.wrap_socket.assert_called_once_with(raw, server_hostname="device")
+        raw.sendall.assert_not_called()
+        raw.close.assert_called_once()
