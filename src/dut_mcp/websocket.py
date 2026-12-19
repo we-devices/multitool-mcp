@@ -78,6 +78,8 @@ class WebSocket:
                     "Device requires operator access. Set WE_MULTITOOL_TOKEN to the running "
                     "firmware's operator token and restart the bridge."
                 )
+            if " 409 " in status and path == "/dap":
+                raise WebSocketError("Enable SWD from this host and close other debug clients (HTTP 409)")
             if " 409 " in status:
                 raise WebSocketError(
                     "Device control session is busy (HTTP 409). Close the other browser tab "
@@ -97,6 +99,18 @@ class WebSocket:
             raw.close()
             raise
         self._socket = raw
+
+    def fileno(self) -> int:
+        return self._socket.fileno() if self._socket is not None else -1
+
+    def interrupt(self) -> None:
+        """Wake a blocking reader. Its owning thread still closes the socket."""
+        sock = self._socket
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
 
     def close(self) -> None:
         sock, self._socket = self._socket, None

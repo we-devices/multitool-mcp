@@ -54,7 +54,7 @@ Set these variables in the environment your client passes to the server to overr
 | `WE_MULTITOOL_CA` | unset | Path to the trusted device `ca.crt`. Selects `wss://we-multitool.local/ws` by default and rejects plaintext URLs. |
 | `WE_MULTITOOL_TIMEOUT_SECONDS` | `5` | Device communication timeout in seconds. The MCP client's tool timeout is separate. |
 
-For a TLS build, obtain the CA file from the trusted provisioning machine. Use `wss://` with a name or IP listed in the device certificate. Without an explicit CA, WSS uses the system trust store. Verification failures stop the connection before authentication. CMSIS-DAP on port 4441 remains unencrypted.
+For a TLS build, obtain the CA file from the trusted provisioning machine. Use `wss://` with a name or IP listed in the device certificate. Without an explicit CA, WSS uses the system trust store. Verification failures stop the connection before authentication. TLS firmware carries CMSIS-DAP commands over a second authenticated WSS connection on the same device.
 
 Pass the token through the bridge environment. Keep it out of URLs, logs and checked-in configuration. The bridge sends it on every WebSocket upgrade. Use an isolated bench network because `ws://` is unencrypted.
 
@@ -78,7 +78,9 @@ The Multitool allows one WebSocket control session at a time. If a connection re
 
 Use a 3.3 V-compatible target with a shared ground. Call `swd_enable` with the SWCLK and SWDIO pins and, if wired, the nRESET and SWO pins.
 
-Start OpenOCD with `swd_session_start`. Pass the OpenOCD executable and trusted configuration files for the adapter and target. Configure the CMSIS-DAP adapter for TCP port 4441 and have it read the probe hostname from `WE_MULTITOOL_HOST`. The server sets this variable from `WE_MULTITOOL_URL`. The target configuration supplies the flash algorithm and any SWO pin routing.
+Start OpenOCD with `swd_session_start`. Pass the OpenOCD executable and trusted configuration files for the adapter and target. Select the CMSIS-DAP TCP backend in the adapter config and defer `init` until the configs have loaded. With `wss://` the bridge starts a one-client relay on a dynamic loopback port, directs stock OpenOCD to it and forwards commands over `/dap`. A failed tunnel ends startup. With `ws://` the standard firmware uses plaintext TCP port 4441 at `WE_MULTITOOL_HOST`. The target configuration supplies the flash algorithm and any SWO pin routing.
+
+For standalone OpenOCD with the TLS browser UI, keep the browser signed in and enable SWD on the same IPv4 host. Set the URL, operator token and CA as above, run `python -m dut_mcp.tunnel`, then connect OpenOCD to `127.0.0.1:4441`. The local endpoint accepts one client and exits on disconnect. Restart the relay for the next session. Only use a trusted workstation because local processes can connect to the loopback port. TLS firmware has no raw listener on port 4441.
 
 | Tools | Purpose |
 | --- | --- |

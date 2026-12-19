@@ -13,6 +13,8 @@ import time
 from urllib.parse import urlsplit
 
 from .device import DeviceError
+from .tunnel import DapTunnel
+from .websocket import WebSocketError
 
 
 def tcl_word(value: str) -> str:
@@ -77,6 +79,7 @@ class ItmDecoder:
 class DebugSession:
     def __init__(self) -> None:
         self.process: subprocess.Popen | None = None
+        self.tunnel: DapTunnel | None = None
         self.control: socket.socket | None = None
         self.trace: socket.socket | None = None
         self.log_path: Path | None = None
@@ -128,6 +131,7 @@ class DebugSession:
         self.log_path = Path(filename)
         env = os.environ.copy()
         env.pop("WE_MULTITOOL_TOKEN", None)
+        env.pop("WE_MCP_TOKEN", None)
         env['WE_MULTITOOL_HOST'] = host
         argv = [str(Path(executable).resolve()), '-c', 'bindto 127.0.0.1',
                 '-c', f'gdb port {gdb_port}; tcl port {tcl_port}; telnet port disabled']
@@ -137,11 +141,17 @@ class DebugSession:
             argv += ['-f', str(Path(file).resolve())]
         self.gdb_port, self.tcl_port = gdb_port, tcl_port
         try:
+            if urlsplit(url).scheme == "wss":
+                self.tunnel = DapTunnel(url)
+                env["WE_MULTITOOL_HOST"] = "127.0.0.1"
+                argv += ["-c", f"cmsis-dap tcp host 127.0.0.1; cmsis-dap tcp port {self.tunnel.port}"]
             with self.log_path.open('wb') as log:
                 self.process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                                                 env=env, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
             deadline = time.monotonic() + startup_timeout_ms / 1000
             while time.monotonic() < deadline:
+                if self.tunnel and self.tunnel.error:
+                    raise DeviceError("Debug tunnel failed: " + self.tunnel.error)
                 if self.process.poll() is not None:
                     raise DeviceError('OpenOCD exited during startup: ' + self.log_tail())
                 try:
@@ -154,7 +164,7 @@ class DebugSession:
                         self.control = None
                     time.sleep(.05)
             raise DeviceError('OpenOCD startup timed out: ' + self.log_tail())
-        except (OSError, DeviceError) as exc:
+        except (OSError, DeviceError, WebSocketError) as exc:
             self.close()
             raise DeviceError(str(exc)) from exc
 
@@ -323,6 +333,9 @@ class DebugSession:
                         self.process.kill()
                         self.process.wait(timeout=3)
             self.process = None
+        if self.tunnel:
+            self.tunnel.close()
+            self.tunnel = None
         self.tpiu = None
         self.gdb_port = self.tcl_port = self.trace_port = None
         if self.log_path:
