@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import os
+import re
 import socket
 import ssl
 import struct
@@ -33,6 +34,10 @@ class WebSocket:
         uri = urlsplit(self.url)
         if uri.scheme not in {"ws", "wss"} or not uri.hostname:
             raise WebSocketError("Device URL must use ws:// or wss://")
+        token = os.environ.get("WE_MULTITOOL_TOKEN", "")
+        if token and not re.fullmatch(r"[a-f0-9]{64}", token):
+            raise WebSocketError("WE_MULTITOOL_TOKEN must contain 64 lowercase hexadecimal characters")
+        authorization = f"Authorization: Bearer {token}\r\n" if token else ""
         port = uri.port or (443 if uri.scheme == "wss" else 80)
         raw = socket.create_connection((uri.hostname, port), timeout=self.timeout)
         if uri.scheme == "wss":
@@ -45,12 +50,17 @@ class WebSocket:
         host = uri.hostname if uri.port is None else f"{uri.hostname}:{uri.port}"
         request = (
             f"GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\n"
-            f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            f"{authorization}Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
         )
         try:
             raw.sendall(request.encode("ascii"))
             response = self._receive_headers(raw)
             status = response.split("\r\n", 1)[0]
+            if " 401 " in status or " 403 " in status:
+                raise WebSocketError(
+                    "Device requires operator access. Set WE_MULTITOOL_TOKEN to the running "
+                    "firmware's operator token and restart the bridge."
+                )
             if " 409 " in status:
                 raise WebSocketError(
                     "Device control session is busy (HTTP 409). Close the other browser tab "

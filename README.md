@@ -50,7 +50,10 @@ Set these variables in the environment your client passes to the server to overr
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `WE_MULTITOOL_URL` | `ws://we-multitool.local/ws` | Device WebSocket endpoint. If the hostname does not resolve, use the device's LAN address and keep the `/ws` suffix. |
+| `WE_MULTITOOL_TOKEN` | unset | Operator token from the running firmware build's private `.cache/mcp-auth.json`. Required for protected WebSockets. Leave unset for legacy devices. |
 | `WE_MULTITOOL_TIMEOUT_SECONDS` | `5` | Device communication timeout in seconds. The MCP client's tool timeout is separate. |
+
+Pass the token through the bridge environment. Keep it out of URLs, logs and checked-in configuration. The bridge sends it on every WebSocket upgrade. Use an isolated bench network because `ws://` is unencrypted.
 
 Restart the MCP client after changing its configuration. Run `device_status` to check connectivity or `pins_get` to inspect GPIO ownership before assigning pins.
 

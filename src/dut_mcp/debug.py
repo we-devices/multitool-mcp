@@ -127,6 +127,7 @@ class DebugSession:
         os.close(fd)
         self.log_path = Path(filename)
         env = os.environ.copy()
+        env.pop("WE_MULTITOOL_TOKEN", None)
         env['WE_MULTITOOL_HOST'] = host
         argv = [str(Path(executable).resolve()), '-c', 'bindto 127.0.0.1',
                 '-c', f'gdb port {gdb_port}; tcl port {tcl_port}; telnet port disabled']
