@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import struct
 import sys
 import traceback
@@ -254,11 +255,23 @@ class DutTools:
         return self._command({"type": "pwm_set", "pin": args["pin"], "dutyCycle": args["duty_percent"]}, "pwm_response")
 
 
+def _tool_filter(value: str) -> Callable[[str], bool]:
+    if not isinstance(value, str) or len(value) > 256:
+        raise ValueError("Invalid tool filter")
+    items = value.split(",")
+    if not all(re.fullmatch(r"[a-z0-9_]+\*?|\*", item) for item in items):
+        raise ValueError("Invalid tool filter")
+    names = set(items)
+    prefixes = tuple(item[:-1] for item in items if item.endswith("*"))
+    return lambda name: name in names or name.startswith(prefixes)
+
+
 class McpServer:
     PROTOCOL_VERSION = "2025-06-18"
 
-    def __init__(self, tools: DutTools) -> None:
+    def __init__(self, tools: DutTools, discovery: str = "*") -> None:
         self.tools = tools
+        self.advertise = _tool_filter(discovery)
 
     def handle(self, request: JsonObject) -> JsonObject | None:
         if "id" not in request:
@@ -276,7 +289,17 @@ class McpServer:
             if method == "ping":
                 return self._result(request_id, {})
             if method == "tools/list":
-                return self._result(request_id, {"tools": [tool.definition() for tool in self.tools.tools.values()]})
+                params = request.get("params", {})
+                if not isinstance(params, dict) or not isinstance(params.get("_meta", {}), dict):
+                    return self._error(request_id, -32602, "Invalid tools/list parameters")
+                try:
+                    selected = _tool_filter(params.get("_meta", {}).get("we.multitool/tools", "*"))
+                except ValueError:
+                    return self._error(request_id, -32602, "Invalid we.multitool/tools filter")
+                return self._result(request_id, {"tools": [
+                    tool.definition() for tool in self.tools.tools.values()
+                    if self.advertise(tool.name) and selected(tool.name)
+                ]})
             if method == "tools/call":
                 params = request.get("params", {})
                 name = params.get("name")
@@ -357,7 +380,7 @@ def main() -> None:
     url = os.environ.get("WE_MULTITOOL_URL", f"{scheme}://we-multitool.local/ws")
     timeout = float(os.environ.get("WE_MULTITOOL_TIMEOUT_SECONDS", "5"))
     client = DeviceClient(url, timeout)
-    server = McpServer(DutTools(client))
+    server = McpServer(DutTools(client), os.environ.get("WE_MCP_TOOLS", "*"))
     try:
         for line in sys.stdin:
             try:

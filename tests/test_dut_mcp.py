@@ -70,6 +70,35 @@ def test_initialize_and_tool_annotations():
     assert tools["i2c_read"]["inputSchema"]["additionalProperties"] is False
 
 
+def test_selective_discovery_is_stateless_and_keeps_catalog_order():
+    base, transport = make_server()
+    request = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+    all_tools = base.handle(request)["result"]["tools"]
+    server = McpServer(base.tools, "swd_read_*,pins_get,pins_*")
+    expected = [t for t in all_tools if t["name"] == "pins_get" or t["name"].startswith("swd_read_")]
+    assert server.handle(request)["result"]["tools"] == expected
+
+    def select(value):
+        return server.handle({**request, "params": {"_meta": {"we.multitool/tools": value}}})
+
+    assert select("pins_get,swd_enable")["result"]["tools"] == [t for t in expected if t["name"] == "pins_get"]
+    assert select("unavailable")["result"]["tools"] == []
+    assert select("*")["result"]["tools"] == expected
+    assert server.handle(request)["result"]["tools"] == expected
+    assert base.handle(request)["result"]["tools"] == all_tools
+    assert not transport.sent
+
+
+@pytest.mark.parametrize("value", ["", "a*b", "a,,b", "*,", "*x", "x**", "x y", "a"*257, 0, None, []])
+def test_discovery_validation(value):
+    server, _ = make_server()
+    with pytest.raises(ValueError):
+        McpServer(server.tools, value)
+    response = server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list",
+                              "params": {"_meta": {"we.multitool/tools": value}}})
+    assert response["error"]["code"] == -32602
+
+
 def test_i2c_read_translates_wire_contract():
     server, transport = make_server([
         b"\x01\x02boot",
