@@ -32,6 +32,7 @@ BYTE = {"type": "integer", "minimum": 0, "maximum": 255}
 SWD_PIN = {"type": "integer", "enum": [*range(1, 19), 21, *range(38, 43), 47, 48]}
 SWD_OPTIONAL_PIN = {"type": "integer", "enum": [-1, *SWD_PIN["enum"]]}
 PORT = {"type": "integer", "minimum": 1024, "maximum": 65535}
+COMPACT = {"type": "boolean"}
 ADDRESS = {"type": "integer", "minimum": 0, "maximum": 4294967295}
 BYTES = {"type": "array", "items": BYTE, "maxItems": 1024}
 
@@ -85,8 +86,8 @@ class DutTools:
                                  "max_frames":{"type":"integer","minimum":1,"maximum":64},
                                  "stack_bytes":{"type":"integer","minimum":32,"maximum":8192}},
                                 ["image_path"]), lambda a: backtrace(self.debug,self.client.url,**a), True),
-            Tool("device_status", "Connect to WE Multitool and return its URL and GPIO ownership map.", _object_schema({}), self.device_status, True),
-            Tool("pins_get", "Read the current GPIO ownership map before assigning pins.", _object_schema({}), self.pins_get, True),
+            Tool("device_status", "Connect to WE Multitool and return its URL and GPIO map. compact=true lists only used pins.", _object_schema({"compact": COMPACT}), self.device_status, True),
+            Tool("pins_get", "Check GPIO owners before assigning pins. compact=true returns total and used pins only.", _object_schema({"compact": COMPACT}), self.pins_get, True),
             Tool("swd_status", "Read probe enable state, SWD/SWO pins and OpenOCD connection status.", _object_schema({}), self.swd_status, True),
             Tool("swd_enable", "Reserve SWD pins and optional nRESET/SWO for a 3.3 V DUT with common GND. Use -1 for unused optional pins.", _object_schema({"swclk_pin": SWD_PIN, "swdio_pin": SWD_PIN, "nreset_pin": SWD_OPTIONAL_PIN, "swo_pin": SWD_OPTIONAL_PIN}, ["swclk_pin", "swdio_pin"]), self.swd_enable),
             Tool("swd_disable", "Stop the owned OpenOCD session and disable the probe, releasing SWD/SWO pins. Disconnects any active debug client.", _object_schema({}), self.swd_disable),
@@ -95,7 +96,7 @@ class DutTools:
             Tool("swd_session_stop", "Stop only this MCP server's OpenOCD process. By default resume a halted DUT before stopping; probe pins stay reserved.", _object_schema({"resume_target": {"type": "boolean"}}), lambda a: self.debug.stop(a.get("resume_target", True))),
             Tool("swd_control", "Halt, resume, single-step, or reset-and-halt the DUT through owned OpenOCD. Reset changes target execution state.", _object_schema({"action": {"type": "string", "enum": ["halt", "resume", "step", "reset_halt"]}}, ["action"]), lambda a: self.debug.control_target(a["action"])),
             Tool("swd_set_speed", "Request SWD speed in kHz. Reset hooks may override it; physical software-generated clock was not measured.", _object_schema({"speed_khz": {"type": "integer", "minimum": 1, "maximum": 8000}}, ["speed_khz"]), self.swd_set_speed, False, True),
-            Tool("swd_read_memory", "Read bounded target memory through OpenOCD. Reads of peripheral registers can have target-specific side effects.", _object_schema({"address": ADDRESS, "length": {"type": "integer", "minimum": 1, "maximum": 16384}}, ["address", "length"]), lambda a: self.debug.read_memory(a["address"], a["length"]), True),
+            Tool("swd_read_memory", "Read memory as hex and base64, or base64 only with compact=true. Peripheral reads can have side effects.", _object_schema({"address": ADDRESS, "length": {"type": "integer", "minimum": 1, "maximum": 16384}, "compact": COMPACT}, ["address", "length"]), self.swd_read_memory, True),
             Tool("swd_write_memory", "Write bounded target RAM or peripheral bytes through OpenOCD. For Flash use swd_flash.", _object_schema({"address": ADDRESS, "data": {"type": "array", "items": BYTE, "minItems": 1, "maxItems": 1024}}, ["address", "data"]), lambda a: self.debug.write_memory(a["address"], a["data"]), destructive=True),
             Tool("swd_flash", "Program and verify a trusted local ELF through OpenOCD, then reset the DUT. Can take up to 120 seconds and erases affected Flash pages; does not automatically unlock protection.", _object_schema({"image_path": {"type": "string"}}, ["image_path"]), lambda a: self.debug.flash(a["image_path"]), destructive=True),
             Tool("swo_start", "Enable UART SWO and selected ITM ports on a Cortex-M DUT through OpenOCD. Probe must have an SWO pin. Supply actual target trace clock; configure pin routing in the target cfg. DUT must run to emit trace.", _object_schema({"tpiu_name": {"type": "string"}, "trace_clock_hz": {"type": "integer", "minimum": 1, "maximum": 1000000000}, "baudrate": {"type": "integer", "minimum": 300, "maximum": 2000000}, "itm_ports": {"type": "array", "items": {"type": "integer", "minimum": 0, "maximum": 31}, "minItems": 1, "maxItems": 32}, "trace_port": PORT}, ["tpiu_name", "trace_clock_hz"]), self.swo_start),
@@ -117,11 +118,21 @@ class DutTools:
             Tool("pwm_set", "Set PWM duty cycle in percent on a configured pin.", _object_schema({"pin": PIN, "duty_percent": {"type": "number", "minimum": 0, "maximum": 100}}, ["pin", "duty_percent"]), self.pwm_set, False, True),
         ]
 
-    def device_status(self, _: JsonObject) -> JsonObject:
-        return {"url": self.client.url, "connected": True, **self.pins_get({})}
+    def device_status(self, args: JsonObject) -> JsonObject:
+        return {"url": self.client.url, "connected": True, **self.pins_get(args)}
 
-    def pins_get(self, _: JsonObject) -> JsonObject:
-        return {"pins": self._command({"type": "pins_get"}, "pins_get").get("pins", [])}
+    def pins_get(self, args: JsonObject) -> JsonObject:
+        pins = self._command({"type": "pins_get"}, "pins_get")["pins"]
+        if args.get("compact"):
+            return {"used": [{"pin": p["pin"], "label": p["label"]} for p in pins if p["used"]],
+                    "total": len(pins)}
+        return {"pins": pins}
+
+    def swd_read_memory(self, args: JsonObject) -> JsonObject:
+        data = self.debug.read_memory(args["address"], args["length"])
+        if args.get("compact"):
+            return {key: data[key] for key in ("address", "length", "base64")}
+        return data
 
     def _probe_command(self, command: JsonObject, event: str) -> JsonObject:
         return self._check_error(self.client.request(command, lambda m: m.get("type") == "swd_status" and m.get("event") == event))

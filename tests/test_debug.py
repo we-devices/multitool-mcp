@@ -15,6 +15,32 @@ def call(server, name, **args):
                           'params': {'name': name, 'arguments': args}})['result']
 
 
+def test_compact_pins_keep_owners_and_default_map():
+    pins = [{'pin': 3, 'label': 'SWD', 'used': True}, {'pin': 4, 'label': 'FREE', 'used': False}]
+    server, transport = make_server([{'type': 'pins_get', 'pins': pins}] * 4)
+    assert call(server, 'pins_get')['structuredContent'] == {'pins': pins}
+    assert call(server, 'pins_get', compact=False)['structuredContent'] == {'pins': pins}
+    expected = {'used': [{'pin': 3, 'label': 'SWD'}], 'total': 2}
+    assert call(server, 'pins_get', compact=True)['structuredContent'] == expected
+    assert call(server, 'device_status', compact=True)['structuredContent']['used'] == expected['used']
+    assert call(server, 'pins_get', compact=1)['isError']
+    assert transport.sent == [{'type': 'pins_get'}] * 4
+
+
+def test_compact_memory_is_lossless_and_opt_in(monkeypatch):
+    server, _ = make_server([])
+    args = dict(address=0x20000000, length=5)
+    data = bytes(range(5))
+    original = dict(**args, hex=data.hex(), base64=base64.b64encode(data).decode())
+    monkeypatch.setattr(server.tools.debug, 'read_memory', lambda address, length: original)
+    assert call(server, 'swd_read_memory', **args, compact='true')['isError']
+    result = call(server, 'swd_read_memory', **args, compact=True)
+    assert result['structuredContent'] == dict(**args, base64=original['base64'])
+    assert json.loads(result['content'][0]['text']) == result['structuredContent']
+    assert call(server, 'swd_read_memory', **args)['structuredContent']['hex'] == data.hex()
+    assert call(server, 'swd_read_memory', **args, compact=False)['structuredContent'] == original
+
+
 def test_probe_matches_event_and_preserves_uart_data():
     server, transport = make_server([
         {'type': 'swd_status', 'event': 'status', 'enabled': False},
