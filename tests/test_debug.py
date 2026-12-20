@@ -1,3 +1,4 @@
+import base64
 import json
 import socket
 import subprocess
@@ -137,6 +138,85 @@ def test_memory_response_and_range_validation():
     debug.control = ControlSocket(b'MCP:0\n0xff\x1a')
     with pytest.raises(DeviceError, match='incomplete'):
         debug.read_memory(0, 2)
+
+
+@pytest.mark.parametrize('base,driver', [(0x08000000, 'stm32l4x'), (0, 'nrf5')])
+def test_flash_width_uses_live_target_and_probed_bank(base, driver):
+    tcl = pytest.importorskip('tkinter').Tcl()
+    tcl.setvar('base', base)
+    tcl.setvar('driver', driver)
+    tcl.eval("""
+        set current cpu
+        set endian little
+        set size 0
+        set probes {}
+        proc target {op} {return $::current}
+        proc cpu {args} {return $::endian}
+        proc other {args} {return little}
+        proc flash {op args} {
+            if {$op eq "probe"} {
+                lappend ::probes [lindex $args 0]
+                set ::size 0x80000
+                return
+            }
+            return [list [list target other driver unrelated base $::base size 0] \
+                         [list target cpu driver $::driver base 0x1fff7000 size 0] \
+                         [list target cpu driver $::driver base $::base size $::size]]
+        }
+    """)
+    debug = DebugSession()
+    debug.command = tcl.eval
+    assert debug._read_width(base, 4) == 32
+    assert debug._read_width(base + 0x7fffc, 4) == 32
+    assert debug._read_width(base + 0x7fffc, 8) == 8
+    assert tcl.eval('set probes') == '2'
+    tcl.eval('set current other')
+    assert debug._read_width(base, 4) == 8
+    tcl.eval('set current cpu; set endian big')
+    assert debug._read_width(base, 4) == 8
+    tcl.eval('set endian little; set size 0; rename flash {}')
+    assert debug._read_width(base, 4) == 8
+
+
+@pytest.mark.parametrize('address,length', [
+    (0x08000001, 4), (0x08000000, 7), (0x20000000, 8), (0x40000000, 4),
+    (0x1fff7000, 4), (0x10001000, 4), (0xe000ed00, 4), (0x083ffffc, 8),
+])
+def test_byte_reads_do_not_probe_or_expand(address, length):
+    debug = DebugSession()
+
+    def command(text, timeout):
+        assert text == f'read_memory {address:#x} 8 {length}'
+        return '0xa5 ' * length
+
+    debug.command = command
+    assert debug.read_memory(address, length)['hex'] == 'a5' * length
+
+
+def test_flash_words_are_little_endian_and_errors_are_not_retried():
+    debug = DebugSession()
+    responses = iter(['0x03020100 0xfffe80ab', '0x1', '0x100000000 0', '-1 0', 'error'])
+    reads = []
+
+    def command(text, timeout=10):
+        if 'flash list' in text:
+            return '0x80000'
+        reads.append(text)
+        result = next(responses)
+        if result == 'error':
+            raise DeviceError('transfer failed')
+        return result
+
+    debug.command = command
+    data = bytes.fromhex('00010203ab80feff')
+    assert debug.read_memory(0x08000000, 8) == {
+        'address': 0x08000000, 'length': 8, 'hex': data.hex(),
+        'base64': base64.b64encode(data).decode(),
+    }
+    for error in ('incomplete', 'invalid', 'invalid', 'transfer failed'):
+        with pytest.raises(DeviceError, match=error):
+            debug.read_memory(0x08000000, 8)
+    assert reads == ['read_memory 0x8000000 32 2'] * 5
 
 
 def test_startup_failure_terminates_owned_process(monkeypatch, tmp_path):
