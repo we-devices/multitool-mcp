@@ -13,6 +13,37 @@ import time
 from urllib.parse import urlsplit
 
 from .device import DeviceError
+from .tunnel import DapTunnel
+from .websocket import WebSocketError
+
+
+# Limit discovery to main array windows. The actual bank may be much smaller.
+_FLASH_WINDOWS = ((0x08000000, 0x08400000, 'stm32l4x'), (0, 0x00400000, 'nrf5'))
+
+# Query live metadata on the local Tcl socket, since the active target can
+# change within a session. Stock configs leave the size zero until probed.
+_FLASH_SIZE = """
+set mcp_size 0
+if {[catch {
+    set mcp_target [target current]
+    if {[$mcp_target cget -endian] eq "little"} {
+        set mcp_index -1
+        foreach mcp_bank [flash list] {
+            incr mcp_index
+            if {[dict get $mcp_bank target] ne $mcp_target ||
+                [dict get $mcp_bank driver] ne "%s" ||
+                [dict get $mcp_bank base] != %d} {continue}
+            if {[dict get $mcp_bank size] == 0} {
+                flash probe $mcp_index
+                set mcp_bank [lindex [flash list] $mcp_index]
+            }
+            set mcp_size [dict get $mcp_bank size]
+            break
+        }
+    }
+}]} {set mcp_size 0}
+set mcp_size
+"""
 
 
 def tcl_word(value: str) -> str:
@@ -77,6 +108,7 @@ class ItmDecoder:
 class DebugSession:
     def __init__(self) -> None:
         self.process: subprocess.Popen | None = None
+        self.tunnel: DapTunnel | None = None
         self.control: socket.socket | None = None
         self.trace: socket.socket | None = None
         self.log_path: Path | None = None
@@ -127,6 +159,8 @@ class DebugSession:
         os.close(fd)
         self.log_path = Path(filename)
         env = os.environ.copy()
+        env.pop("WE_MULTITOOL_TOKEN", None)
+        env.pop("WE_MCP_TOKEN", None)
         env['WE_MULTITOOL_HOST'] = host
         argv = [str(Path(executable).resolve()), '-c', 'bindto 127.0.0.1',
                 '-c', f'gdb port {gdb_port}; tcl port {tcl_port}; telnet port disabled']
@@ -136,11 +170,17 @@ class DebugSession:
             argv += ['-f', str(Path(file).resolve())]
         self.gdb_port, self.tcl_port = gdb_port, tcl_port
         try:
+            if urlsplit(url).scheme == "wss":
+                self.tunnel = DapTunnel(url)
+                env["WE_MULTITOOL_HOST"] = "127.0.0.1"
+                argv += ["-c", f"cmsis-dap tcp host 127.0.0.1; cmsis-dap tcp port {self.tunnel.port}"]
             with self.log_path.open('wb') as log:
                 self.process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                                                 env=env, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
             deadline = time.monotonic() + startup_timeout_ms / 1000
             while time.monotonic() < deadline:
+                if self.tunnel and self.tunnel.error:
+                    raise DeviceError("Debug tunnel failed: " + self.tunnel.error)
                 if self.process.poll() is not None:
                     raise DeviceError('OpenOCD exited during startup: ' + self.log_tail())
                 try:
@@ -153,7 +193,7 @@ class DebugSession:
                         self.control = None
                     time.sleep(.05)
             raise DeviceError('OpenOCD startup timed out: ' + self.log_tail())
-        except (OSError, DeviceError) as exc:
+        except (OSError, DeviceError, WebSocketError) as exc:
             self.close()
             raise DeviceError(str(exc)) from exc
 
@@ -191,12 +231,31 @@ class DebugSession:
             self.control = None  # Discard any late reply; never reuse a timed-out stream.
             raise DeviceError(f'OpenOCD communication failed: {exc}') from exc
 
+    def _read_width(self, address: int, length: int) -> int:
+        if address % 4 or length % 4:
+            return 8
+        for base, limit, driver in _FLASH_WINDOWS:
+            if base <= address and address + length <= limit:
+                try:
+                    size = int(self.command(_FLASH_SIZE % (driver, base)), 0)
+                except ValueError:
+                    return 8
+                if address + length <= base + size <= limit:
+                    return 32
+        return 8
+
     def read_memory(self, address: int, length: int) -> dict:
         self._range(address, length)
-        result = self.command(f'read_memory {address:#x} 8 {length}', timeout=30)
+        width = self._read_width(address, length)
+        stride = width // 8
+        # Never retry a failed transfer at a different width.
+        result = self.command(f'read_memory {address:#x} {width} {length // stride}', timeout=30)
         try:
-            data = bytes(int(word, 0) for word in result.split())
-        except ValueError as exc:
+            if stride == 1:
+                data = bytes(int(word, 0) for word in result.split())
+            else:
+                data = b''.join(int(word, 0).to_bytes(4, 'little') for word in result.split())
+        except (ValueError, OverflowError) as exc:
             raise DeviceError('OpenOCD returned invalid memory data') from exc
         if len(data) != length:
             raise DeviceError('OpenOCD returned an incomplete memory read')
@@ -322,6 +381,9 @@ class DebugSession:
                         self.process.kill()
                         self.process.wait(timeout=3)
             self.process = None
+        if self.tunnel:
+            self.tunnel.close()
+            self.tunnel = None
         self.tpiu = None
         self.gdb_port = self.tcl_port = self.trace_port = None
         if self.log_path:

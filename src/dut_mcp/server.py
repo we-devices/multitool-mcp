@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import struct
 import sys
 import traceback
@@ -13,6 +14,8 @@ from typing import Any, Callable
 
 from .device import DeviceClient, DeviceError
 from .debug import DebugSession
+from .backtrace import backtrace
+from .symbols import symbolize
 
 JsonObject = dict[str, Any]
 
@@ -30,6 +33,7 @@ BYTE = {"type": "integer", "minimum": 0, "maximum": 255}
 SWD_PIN = {"type": "integer", "enum": [*range(1, 19), 21, *range(38, 43), 47, 48]}
 SWD_OPTIONAL_PIN = {"type": "integer", "enum": [-1, *SWD_PIN["enum"]]}
 PORT = {"type": "integer", "minimum": 1024, "maximum": 65535}
+COMPACT = {"type": "boolean"}
 ADDRESS = {"type": "integer", "minimum": 0, "maximum": 4294967295}
 BYTES = {"type": "array", "items": BYTE, "maxItems": 1024}
 
@@ -72,8 +76,19 @@ class DutTools:
 
     def _build_tools(self) -> list[Tool]:
         return [
-            Tool("device_status", "Connect to WE Multitool and return its URL and GPIO ownership map.", _object_schema({}), self.device_status, True),
-            Tool("pins_get", "Read the current GPIO ownership map before assigning pins.", _object_schema({}), self.pins_get, True),
+            Tool("swd_symbolize", "Resolve Thumb instruction addresses in a trusted local Arm ELF, offline.",
+                 _object_schema({"image_path": {"type":"string"},
+                                 "addresses":{"type":"array","items":ADDRESS,"minItems":1,"maxItems":64}},
+                                ["image_path","addresses"]), lambda a: symbolize(**a), True),
+            Tool("swd_backtrace", "Unwind a saved Cortex-M capture or live 64 KiB nRF52832 with its matching ELF. Use capture_session for a saved crash, embedded_session for live /mcp, or neither for halted OpenOCD.",
+                 _object_schema({"image_path":{"type":"string"}, "embedded_session":{"type":"string"},
+                                 "capture_session":{"type":"string"},
+                                 "capture_id":{"type":"integer","minimum":1,"maximum":4294967295},
+                                 "max_frames":{"type":"integer","minimum":1,"maximum":64},
+                                 "stack_bytes":{"type":"integer","minimum":32,"maximum":8192}},
+                                ["image_path"]), lambda a: backtrace(self.debug,self.client.url,**a), True),
+            Tool("device_status", "Connect to WE Multitool and return its URL and GPIO map. compact=true lists only used pins.", _object_schema({"compact": COMPACT}), self.device_status, True),
+            Tool("pins_get", "Check GPIO owners before assigning pins. compact=true returns total and used pins only.", _object_schema({"compact": COMPACT}), self.pins_get, True),
             Tool("swd_status", "Read probe enable state, SWD/SWO pins and OpenOCD connection status.", _object_schema({}), self.swd_status, True),
             Tool("swd_enable", "Reserve SWD pins and optional nRESET/SWO for a 3.3 V DUT with common GND. Use -1 for unused optional pins.", _object_schema({"swclk_pin": SWD_PIN, "swdio_pin": SWD_PIN, "nreset_pin": SWD_OPTIONAL_PIN, "swo_pin": SWD_OPTIONAL_PIN}, ["swclk_pin", "swdio_pin"]), self.swd_enable),
             Tool("swd_disable", "Stop the owned OpenOCD session and disable the probe, releasing SWD/SWO pins. Disconnects any active debug client.", _object_schema({}), self.swd_disable),
@@ -82,7 +97,7 @@ class DutTools:
             Tool("swd_session_stop", "Stop only this MCP server's OpenOCD process. By default resume a halted DUT before stopping; probe pins stay reserved.", _object_schema({"resume_target": {"type": "boolean"}}), lambda a: self.debug.stop(a.get("resume_target", True))),
             Tool("swd_control", "Halt, resume, single-step, or reset-and-halt the DUT through owned OpenOCD. Reset changes target execution state.", _object_schema({"action": {"type": "string", "enum": ["halt", "resume", "step", "reset_halt"]}}, ["action"]), lambda a: self.debug.control_target(a["action"])),
             Tool("swd_set_speed", "Request SWD speed in kHz. Reset hooks may override it; physical software-generated clock was not measured.", _object_schema({"speed_khz": {"type": "integer", "minimum": 1, "maximum": 8000}}, ["speed_khz"]), self.swd_set_speed, False, True),
-            Tool("swd_read_memory", "Read bounded target memory through OpenOCD. Reads of peripheral registers can have target-specific side effects.", _object_schema({"address": ADDRESS, "length": {"type": "integer", "minimum": 1, "maximum": 16384}}, ["address", "length"]), lambda a: self.debug.read_memory(a["address"], a["length"]), True),
+            Tool("swd_read_memory", "Read memory as hex and base64, or base64 only with compact=true. Peripheral reads can have side effects.", _object_schema({"address": ADDRESS, "length": {"type": "integer", "minimum": 1, "maximum": 16384}, "compact": COMPACT}, ["address", "length"]), self.swd_read_memory, True),
             Tool("swd_write_memory", "Write bounded target RAM or peripheral bytes through OpenOCD. For Flash use swd_flash.", _object_schema({"address": ADDRESS, "data": {"type": "array", "items": BYTE, "minItems": 1, "maxItems": 1024}}, ["address", "data"]), lambda a: self.debug.write_memory(a["address"], a["data"]), destructive=True),
             Tool("swd_flash", "Program and verify a trusted local ELF through OpenOCD, then reset the DUT. Can take up to 120 seconds and erases affected Flash pages; does not automatically unlock protection.", _object_schema({"image_path": {"type": "string"}}, ["image_path"]), lambda a: self.debug.flash(a["image_path"]), destructive=True),
             Tool("swo_start", "Enable UART SWO and selected ITM ports on a Cortex-M DUT through OpenOCD. Probe must have an SWO pin. Supply actual target trace clock; configure pin routing in the target cfg. DUT must run to emit trace.", _object_schema({"tpiu_name": {"type": "string"}, "trace_clock_hz": {"type": "integer", "minimum": 1, "maximum": 1000000000}, "baudrate": {"type": "integer", "minimum": 300, "maximum": 2000000}, "itm_ports": {"type": "array", "items": {"type": "integer", "minimum": 0, "maximum": 31}, "minItems": 1, "maxItems": 32}, "trace_port": PORT}, ["tpiu_name", "trace_clock_hz"]), self.swo_start),
@@ -104,11 +119,21 @@ class DutTools:
             Tool("pwm_set", "Set PWM duty cycle in percent on a configured pin.", _object_schema({"pin": PIN, "duty_percent": {"type": "number", "minimum": 0, "maximum": 100}}, ["pin", "duty_percent"]), self.pwm_set, False, True),
         ]
 
-    def device_status(self, _: JsonObject) -> JsonObject:
-        return {"url": self.client.url, "connected": True, **self.pins_get({})}
+    def device_status(self, args: JsonObject) -> JsonObject:
+        return {"url": self.client.url, "connected": True, **self.pins_get(args)}
 
-    def pins_get(self, _: JsonObject) -> JsonObject:
-        return {"pins": self._command({"type": "pins_get"}, "pins_get").get("pins", [])}
+    def pins_get(self, args: JsonObject) -> JsonObject:
+        pins = self._command({"type": "pins_get"}, "pins_get")["pins"]
+        if args.get("compact"):
+            return {"used": [{"pin": p["pin"], "label": p["label"]} for p in pins if p["used"]],
+                    "total": len(pins)}
+        return {"pins": pins}
+
+    def swd_read_memory(self, args: JsonObject) -> JsonObject:
+        data = self.debug.read_memory(args["address"], args["length"])
+        if args.get("compact"):
+            return {key: data[key] for key in ("address", "length", "base64")}
+        return data
 
     def _probe_command(self, command: JsonObject, event: str) -> JsonObject:
         return self._check_error(self.client.request(command, lambda m: m.get("type") == "swd_status" and m.get("event") == event))
@@ -230,11 +255,23 @@ class DutTools:
         return self._command({"type": "pwm_set", "pin": args["pin"], "dutyCycle": args["duty_percent"]}, "pwm_response")
 
 
+def _tool_filter(value: str) -> Callable[[str], bool]:
+    if not isinstance(value, str) or len(value) > 256:
+        raise ValueError("Invalid tool filter")
+    items = value.split(",")
+    if not all(re.fullmatch(r"[a-z0-9_]+\*?|\*", item) for item in items):
+        raise ValueError("Invalid tool filter")
+    names = set(items)
+    prefixes = tuple(item[:-1] for item in items if item.endswith("*"))
+    return lambda name: name in names or name.startswith(prefixes)
+
+
 class McpServer:
     PROTOCOL_VERSION = "2025-06-18"
 
-    def __init__(self, tools: DutTools) -> None:
+    def __init__(self, tools: DutTools, discovery: str = "*") -> None:
         self.tools = tools
+        self.advertise = _tool_filter(discovery)
 
     def handle(self, request: JsonObject) -> JsonObject | None:
         if "id" not in request:
@@ -252,7 +289,17 @@ class McpServer:
             if method == "ping":
                 return self._result(request_id, {})
             if method == "tools/list":
-                return self._result(request_id, {"tools": [tool.definition() for tool in self.tools.tools.values()]})
+                params = request.get("params", {})
+                if not isinstance(params, dict) or not isinstance(params.get("_meta", {}), dict):
+                    return self._error(request_id, -32602, "Invalid tools/list parameters")
+                try:
+                    selected = _tool_filter(params.get("_meta", {}).get("we.multitool/tools", "*"))
+                except ValueError:
+                    return self._error(request_id, -32602, "Invalid we.multitool/tools filter")
+                return self._result(request_id, {"tools": [
+                    tool.definition() for tool in self.tools.tools.values()
+                    if self.advertise(tool.name) and selected(tool.name)
+                ]})
             if method == "tools/call":
                 params = request.get("params", {})
                 name = params.get("name")
@@ -329,10 +376,11 @@ class McpServer:
 
 
 def main() -> None:
-    url = os.environ.get("WE_MULTITOOL_URL", "ws://we-multitool.local/ws")
+    scheme = "wss" if "WE_MULTITOOL_CA" in os.environ else "ws"
+    url = os.environ.get("WE_MULTITOOL_URL", f"{scheme}://we-multitool.local/ws")
     timeout = float(os.environ.get("WE_MULTITOOL_TIMEOUT_SECONDS", "5"))
     client = DeviceClient(url, timeout)
-    server = McpServer(DutTools(client))
+    server = McpServer(DutTools(client), os.environ.get("WE_MCP_TOOLS", "*"))
     try:
         for line in sys.stdin:
             try:

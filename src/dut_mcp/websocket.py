@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import os
+import re
 import socket
 import ssl
 import struct
@@ -15,6 +16,20 @@ from .wire import MAX_PACKET
 
 class WebSocketError(RuntimeError):
     pass
+
+
+def operator_token() -> str:
+    token = os.environ.get("WE_MULTITOOL_TOKEN", "")
+    if token and not re.fullmatch(r"[a-f0-9]{64}", token):
+        raise WebSocketError("WE_MULTITOOL_TOKEN must contain 64 lowercase hexadecimal characters")
+    return token
+
+
+def device_context(scheme: str) -> ssl.SSLContext | None:
+    ca = os.environ.get("WE_MULTITOOL_CA")
+    if ca is not None and (not ca or scheme != "wss"):
+        raise WebSocketError("WE_MULTITOOL_CA requires a certificate file and a wss:// device URL")
+    return ssl.create_default_context(cafile=ca) if scheme == "wss" else None
 
 
 class WebSocket:
@@ -33,10 +48,17 @@ class WebSocket:
         uri = urlsplit(self.url)
         if uri.scheme not in {"ws", "wss"} or not uri.hostname:
             raise WebSocketError("Device URL must use ws:// or wss://")
+        token = operator_token()
+        authorization = f"Authorization: Bearer {token}\r\n" if token else ""
+        context = device_context(uri.scheme)
         port = uri.port or (443 if uri.scheme == "wss" else 80)
         raw = socket.create_connection((uri.hostname, port), timeout=self.timeout)
-        if uri.scheme == "wss":
-            raw = ssl.create_default_context().wrap_socket(raw, server_hostname=uri.hostname)
+        if context:
+            try:
+                raw = context.wrap_socket(raw, server_hostname=uri.hostname)
+            except OSError:
+                raw.close()
+                raise
         raw.settimeout(self.timeout)
         key = base64.b64encode(os.urandom(16)).decode("ascii")
         path = uri.path or "/"
@@ -45,12 +67,19 @@ class WebSocket:
         host = uri.hostname if uri.port is None else f"{uri.hostname}:{uri.port}"
         request = (
             f"GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\n"
-            f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            f"{authorization}Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
         )
         try:
             raw.sendall(request.encode("ascii"))
             response = self._receive_headers(raw)
             status = response.split("\r\n", 1)[0]
+            if " 401 " in status or " 403 " in status:
+                raise WebSocketError(
+                    "Device requires operator access. Set WE_MULTITOOL_TOKEN to the running "
+                    "firmware's operator token and restart the bridge."
+                )
+            if " 409 " in status and path == "/dap":
+                raise WebSocketError("Enable SWD from this host and close other debug clients (HTTP 409)")
             if " 409 " in status:
                 raise WebSocketError(
                     "Device control session is busy (HTTP 409). Close the other browser tab "
@@ -70,6 +99,18 @@ class WebSocket:
             raw.close()
             raise
         self._socket = raw
+
+    def fileno(self) -> int:
+        return self._socket.fileno() if self._socket is not None else -1
+
+    def interrupt(self) -> None:
+        """Wake a blocking reader. Its owning thread still closes the socket."""
+        sock = self._socket
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
 
     def close(self) -> None:
         sock, self._socket = self._socket, None
